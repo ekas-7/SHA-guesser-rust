@@ -2,8 +2,8 @@ use clap::{Parser, ValueEnum};
 use hex;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
-use sha1::{Digest as Sha1Digest, Sha1};
-use sha2::{Digest as Sha2Digest, Sha256, Sha512};
+use sha1::Sha1;
+use sha2::{Sha256, Sha512, Digest};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -51,7 +51,7 @@ struct Args {
     lowercase: bool,
 
     /// Number of threads to use (default: number of CPU cores)
-    #[arg(short, long)]
+    #[arg(short = 'j', long)]
     threads: Option<usize>,
 }
 
@@ -137,29 +137,8 @@ fn hash_string(input: &str, algorithm: &ShaAlgorithm) -> String {
     }
 }
 
-fn generate_combinations(charset: &[char], length: usize) -> Vec<String> {
-    if length == 0 {
-        return vec![String::new()];
-    }
-
-    let mut combinations = Vec::new();
-    let base = charset.len();
-    let total_combinations = base.pow(length as u32);
-
-    for i in 0..total_combinations {
-        let mut combination = String::with_capacity(length);
-        let mut num = i;
-
-        for _ in 0..length {
-            combination.push(charset[num % base]);
-            num /= base;
-        }
-
-        combinations.push(combination);
-    }
-
-    combinations
-}
+// `generate_combinations` removed — we use an index-based generator to avoid
+// allocating all candidates for large search spaces.
 
 fn brute_force_parallel(
     target: &str,
@@ -184,7 +163,10 @@ fn brute_force_parallel(
             break;
         }
 
-        let total_combinations = charset.len().pow(length as u32);
+
+        // Use a range-based approach instead of materializing all combinations.
+        // This keeps memory usage low and lets the progress bar update while work is happening.
+        let total_combinations = (charset.len() as u64).pow(length as u32);
         println!("Trying passwords of length {}: {} combinations", length, total_combinations);
 
         let pb = ProgressBar::new(total_combinations as u64);
@@ -195,31 +177,44 @@ fn brute_force_parallel(
                 .progress_chars("##-"),
         );
 
-        let combinations = generate_combinations(charset, length);
-        let chunk_size = (combinations.len() / rayon::current_num_threads()).max(1000);
+        // Helper: convert an index in [0, total_combinations) to the corresponding password
+        fn index_to_password(mut idx: u64, charset: &[char], length: usize) -> String {
+            let base = charset.len() as u64;
+            let mut chars = Vec::with_capacity(length);
+            for _ in 0..length {
+                let c = charset[(idx % base) as usize];
+                chars.push(c);
+                idx /= base;
+            }
+            // The loop produces least-significant char first; reverse to get correct order
+            chars.reverse();
+            chars.into_iter().collect()
+        }
 
-        let result = combinations
-            .par_chunks(chunk_size)
-            .find_map_any(|chunk| {
-                for password in chunk {
-                    if found.load(Ordering::Relaxed) {
-                        return None;
-                    }
-
-                    let hash = hash_string(password, algorithm);
-                    pb.inc(1);
-
-                    if hash.to_lowercase() == target_lower {
-                        found.store(true, Ordering::Relaxed);
-                        pb.finish_with_message("Password found!");
-                        return Some(password.clone());
-                    }
+        // Parallel iterate over the numeric range so we never allocate all candidates.
+        let result = (0..total_combinations)
+            .into_par_iter()
+            .find_any(|i| {
+                if found.load(Ordering::Relaxed) {
+                    return false;
                 }
-                None
+
+                let password = index_to_password(*i, charset, length);
+                let hash = hash_string(&password, algorithm);
+                pb.inc(1);
+
+                if hash.to_lowercase() == target_lower {
+                    found.store(true, Ordering::Relaxed);
+                    return true;
+                }
+
+                false
             });
 
-        if let Some(password) = result {
+        if let Some(idx) = result {
+            let password = index_to_password(idx, charset, length);
             let elapsed = start_time.elapsed();
+            pb.finish_with_message("Password found!");
             println!("\n🎉 PASSWORD FOUND!");
             println!("Password: {}", password);
             println!("Hash: {}", hash_string(&password, algorithm));
@@ -283,12 +278,12 @@ fn main() {
 
     println!("Total estimated combinations: {}", total_combinations);
     
-    if total_combinations > 100_000_000 {
-        println!("⚠️  Warning: This will take a very long time! Consider reducing length or character set.");
-        println!("Press Ctrl+C to cancel or Enter to continue...");
-        let mut input = String::new();
-        std::io::stdin().read_line(&mut input).unwrap();
-    }
+    // if total_combinations > 100_000_000 {
+    //     println!("⚠️  Warning: This will take a very long time! Consider reducing length or character set.");
+    //     println!("Press Ctrl+C to cancel or Enter to continue...");
+    //     let mut input = String::new();
+    //     std::io::stdin().read_line(&mut input).unwrap();
+    // }
 
     // Start brute force attack
     brute_force_parallel(
